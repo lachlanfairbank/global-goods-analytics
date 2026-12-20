@@ -22,7 +22,7 @@ using zip.lexy.tgame.simulation.consumption;
 using zip.lexy.tgame.simulation;
 using zip.lexy.tgame.constants;
 
-[assembly: MelonInfo(typeof(GlobalGoods.Mod), "Global Goods Analytics", "1.1.0", "Lachlan")]
+[assembly: MelonInfo(typeof(GlobalGoods.Mod), "Global Goods Analytics", "1.1.1", "Lachlan")]
 [assembly: MelonGame("lexy.zip", "trading-game")]
 
 namespace GlobalGoods
@@ -57,8 +57,8 @@ namespace GlobalGoods
 
         static float Amount(IDictionary values, string good)
         {
-            if (!values.Contains(good) || values[good] == null) return 0;
-            return Convert.ToSingle(AccessTools.Property(values[good].GetType(), "amount").GetValue(values[good], null));
+            var stack = (ItemStack)values[good];
+            return stack == null ? 0 : Convert.ToSingle(stack.amount);
         }
 
         public static IEnumerable<Row> Sort(IEnumerable<Row> rows, bool deficit)
@@ -88,7 +88,7 @@ namespace GlobalGoods
     [HarmonyPatch(typeof(StatisticsManager), "SaveMonthlyStatistics")]
     public static class MonthlyStatisticsPatch
     {
-        static void Postfix() { Panel.RequestMonthlyRefresh(); }
+        static void Postfix() { Panel.RequestRefresh(); }
     }
 
     public static class Panel
@@ -101,7 +101,8 @@ namespace GlobalGoods
         static string filter = "All";
         static bool active;
         static bool oldGraph, oldTime;
-        static int monthlyRefreshPending;
+        static int refreshPending;
+        static List<Row> cachedRows;
 
         public static void Attach(BusinessesAnalytics analytics)
         {
@@ -154,9 +155,9 @@ namespace GlobalGoods
             controls.SetActive(true);
             var cr = (RectTransform)controls.transform;
             cr.anchorMin = new Vector2(0.5f, 1); cr.anchorMax = cr.anchorMin; cr.anchoredPosition = new Vector2(0, -10); cr.sizeDelta = new Vector2(380, 26);
-            CloneButton(template, controls.transform, "all", "All", () => { filter = "All"; Refresh(); });
-            CloneButton(template, controls.transform, "deficit", "Deficit", () => { filter = "Deficit"; Refresh(); });
-            CloneButton(template, controls.transform, "surplus", "Surplus", () => { filter = "Surplus"; Refresh(); });
+            CloneButton(template, controls.transform, "all", "All", () => SetFilter("All"));
+            CloneButton(template, controls.transform, "deficit", "Deficit", () => SetFilter("Deficit"));
+            CloneButton(template, controls.transform, "surplus", "Surplus", () => SetFilter("Surplus"));
             controls.GetComponent<LContainer>().ReloadChildren(false);
             AccessTools.Method(typeof(LButtonGroup), "SetSprites").Invoke(controls.GetComponent<LButtonGroup>(), null);
             columns = new TextMeshProUGUI[4];
@@ -181,10 +182,12 @@ namespace GlobalGoods
         {
             try
             {
-                if (!active) { oldGraph = graph.activeSelf; oldTime = timeScale.activeSelf; }
+                if (active && panel.activeSelf) return;
+                oldGraph = graph.activeSelf; oldTime = timeScale.activeSelf;
                 active = true; graph.SetActive(false); timeScale.SetActive(false);
                 foreach (var selected in group.GetComponentsInChildren<LButtonSelectable>(true)) selected.selected = selected == goodsSelection;
-                filter = "All"; panel.SetActive(true); Refresh();
+                filter = "All"; panel.SetActive(true);
+                cachedRows = null; RequestRefresh();
             }
             catch (Exception ex) { MelonLogger.Error("Global goods open: " + ex); }
         }
@@ -192,21 +195,21 @@ namespace GlobalGoods
         public static void Restore(BusinessesAnalytics analytics)
         {
             if (!active || owner != analytics) return;
-            active = false;
+            active = false; cachedRows = null;
             if (panel != null) panel.SetActive(false);
             if (graph != null) graph.SetActive(oldGraph);
             if (timeScale != null) timeScale.SetActive(oldTime);
             if (goodsSelection != null) goodsSelection.selected = false;
         }
 
-        public static void RequestMonthlyRefresh()
+        public static void RequestRefresh()
         {
-            Interlocked.Exchange(ref monthlyRefreshPending, 1);
+            Interlocked.Exchange(ref refreshPending, 1);
         }
 
         public static void ProcessPendingRefresh()
         {
-            if (Interlocked.Exchange(ref monthlyRefreshPending, 0) != 0 && active && panel != null && panel.activeInHierarchy)
+            if (Interlocked.Exchange(ref refreshPending, 0) != 0 && active && panel != null && panel.activeInHierarchy)
                 Refresh();
         }
 
@@ -223,23 +226,42 @@ namespace GlobalGoods
                     data.Add(Tuple.Create((IDictionary)Production.GetPlayerProduction(city), (IDictionary)BusinessConsumption.GetHumanConsumption(city)));
                     data.Add(Tuple.Create((IDictionary)Production.GetRobotProduction(city), (IDictionary)BusinessConsumption.GetRobotConsumption(city)));
                 }
-                var rows = Totals.Sort(Totals.Build(Goods.ALL, data), filter != "Surplus");
-                if (filter == "Deficit") rows = rows.Where(r => r.Net < 0);
-                if (filter == "Surplus") rows = rows.Where(r => r.Net > 0);
-                var names = new List<string>{"Good / month (" + filter + ")"}; var produced = new List<string>{"Production"};
-                var consumed = new List<string>{"Consumption"}; var net = new List<string>{"Net"};
-                foreach (var row in rows)
-                {
-                    names.Add(CultureInfo.InvariantCulture.TextInfo.ToTitleCase(row.Good.Replace('-', ' ')));
-                    produced.Add(row.Production.ToString("0.0", CultureInfo.InvariantCulture));
-                    consumed.Add(row.Consumption.ToString("0.0", CultureInfo.InvariantCulture));
-                    var colour = row.Net < 0 ? "#F17C76" : row.Net > 0 ? "#80D7AD" : "#FFFFFF";
-                    net.Add("<color=" + colour + ">" + row.Net.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) + "</color>");
-                }
-                columns[0].text = string.Join("\n", names.ToArray()); columns[1].text = string.Join("\n", produced.ToArray());
-                columns[2].text = string.Join("\n", consumed.ToArray()); columns[3].text = string.Join("\n", net.ToArray());
+                cachedRows = Totals.Build(Goods.ALL, data);
+                Render();
             }
-            catch (Exception ex) { columns[0].text = "Unable to calculate global goods. See log."; MelonLogger.Error("Global goods refresh: " + ex); }
+            catch (Exception ex)
+            {
+                cachedRows = null;
+                foreach (var column in columns) column.text = "";
+                columns[0].text = "Unable to calculate global goods. See log.";
+                MelonLogger.Error("Global goods refresh: " + ex);
+            }
+        }
+
+        static void SetFilter(string value)
+        {
+            if (filter == value) return;
+            filter = value;
+            if (cachedRows != null) Render();
+        }
+
+        static void Render()
+        {
+            var rows = Totals.Sort(cachedRows, filter != "Surplus");
+            if (filter == "Deficit") rows = rows.Where(r => r.Net < 0);
+            if (filter == "Surplus") rows = rows.Where(r => r.Net > 0);
+            var names = new List<string>{"Good / month (" + filter + ")"}; var produced = new List<string>{"Production"};
+            var consumed = new List<string>{"Consumption"}; var net = new List<string>{"Net"};
+            foreach (var row in rows)
+            {
+                names.Add(CultureInfo.InvariantCulture.TextInfo.ToTitleCase(row.Good.Replace('-', ' ')));
+                produced.Add(row.Production.ToString("0.0", CultureInfo.InvariantCulture));
+                consumed.Add(row.Consumption.ToString("0.0", CultureInfo.InvariantCulture));
+                var colour = row.Net < 0 ? "#F17C76" : row.Net > 0 ? "#80D7AD" : "#FFFFFF";
+                net.Add("<color=" + colour + ">" + row.Net.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) + "</color>");
+            }
+            columns[0].text = string.Join("\n", names.ToArray()); columns[1].text = string.Join("\n", produced.ToArray());
+            columns[2].text = string.Join("\n", consumed.ToArray()); columns[3].text = string.Join("\n", net.ToArray());
         }
     }
 }
