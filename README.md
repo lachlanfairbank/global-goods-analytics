@@ -38,8 +38,6 @@ LD_PRELOAD=./MelonLoader.Bootstrap.so %command%
 - **Deficit** shows goods whose consumption exceeds production. The balance is red.
 - **Surplus** shows goods whose production exceeds consumption. The balance is green.
 
-The table includes towns, your businesses and AI traders. It updates every eight turns and keeps your selected filter. The balance is production minus consumption. Trades and missing supplies can change how much stock actually accumulates.
+The table includes towns, your businesses and AI traders. It updates every eight turns and keeps your selected filter.
 
 To update, close the game and replace the DLL. To uninstall, delete `GlobalGoodsAnalytics.dll` from `Mods`.
-
-Tested on native Linux. Windows uses the same mod file but hasn't been tested yet.
